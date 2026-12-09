@@ -19,6 +19,7 @@ import {LiveManager} from "./clients/livemanager";
 import {RelationshipManager} from "./clients/relationshipmanager";
 import {StorageManager} from "./clients/storagemanager";
 import {AccessManager} from "./clients/accessmanager";
+import type {DaptinAccessManagerOptions} from "./clients/accessmanager";
 import type {DaptinJsonApiClientLike} from "./types/jsonapi";
 
 export type * from "./types/action";
@@ -33,12 +34,14 @@ export {
   DaptinPermissionByScope,
   DaptinPermissionFlags,
   DaptinPermissionSets,
+  DaptinUnsupportedGrantOperationError,
   hasPermission,
   permissionValue,
   removePermission,
   summarizePermission
 } from "./clients/accessmanager";
 export type {
+  DaptinAccessManagerOptions,
   DaptinObjectUsergroupAccess,
   DaptinObjectUsergroupAccessResponse,
   DaptinObjectUsergroupUpdateOptions,
@@ -99,7 +102,7 @@ export class DaptinClient {
   public storageManager: StorageManager;
   public accessManager: AccessManager;
 
-  constructor(endpoint, debug, tokenGetter, axiosConfig  : any) {
+  constructor(endpoint, debug, tokenGetter, axiosConfig: any, accessOptions: DaptinAccessManagerOptions = {}) {
     const that = this;
     debug = debug || false;
     axiosConfig = axiosConfig || {}
@@ -132,7 +135,7 @@ export class DaptinClient {
     that.liveManager = new LiveManager(that.appConfig, that.tokenGetter);
     that.relationshipManager = new RelationshipManager(that.appConfig, that.tokenGetter, axiosInstance);
     that.storageManager = new StorageManager(that.actionManager);
-    that.accessManager = new AccessManager(that.appConfig, that.tokenGetter, axiosInstance);
+    that.accessManager = new AccessManager(that.appConfig, that.tokenGetter, axiosInstance, accessOptions);
 
     that.jsonApi.insertMiddlewareBefore("HEADER", {
       name: "Auth Header middleware",

@@ -1,17 +1,5 @@
 # Daptin Access API Shapes
 
-Captured: 2026-05-25
-
-Source instance:
-
-- Daptin binary: `/Users/artpar/go/bin/daptin`
-- Base URL: `http://localhost:18085`
-- Database: fresh sqlite database under `/tmp/daptin-js-client-access-sdk.dqa5j2`
-- Storage/cache/Olric: isolated temp paths and ports
-
-The SDK access manager implementation was smoke-tested against the built SDK
-and this fresh Daptin instance.
-
 ## Permission Bits
 
 Permission bit constants match Daptin backend `auth.AuthPermission` values:
@@ -60,8 +48,8 @@ Content-Type: application/json
 }
 ```
 
-The live smoke added two usergroups to one `template` by calling this shape
-twice through `DaptinClient.accessManager.addObjectUsergroup`.
+This helper uses the server's default mask. Use the scoped upsert below to
+supply a mask at creation time.
 
 ## List Object Usergroups
 
@@ -105,42 +93,48 @@ The SDK normalizes this into `DaptinObjectUsergroupAccess` rows with explicit
 `relationReferenceId`, `groupReferenceId`, `permission`, relation timestamps,
 and a `group` object.
 
-## Update Relation Permission
+## Write a Scoped Grant
 
-Permission updates use the generated join-table resource and the relation row
-reference id, not the target group id.
+Daptin v0.13.79 introduced the supported grant contract. Enable
+`scopedUsergroupGrants` on `DaptinClient` only for a server implementing it.
+Older servers such as v0.13.76 can accept the linkage write while ignoring
+its `permission` field.
 
 ```http
-PATCH /api/template_template_id_has_usergroup_usergroup_id/{relation_reference_id}
+PATCH /api/template/{template_reference_id}/relationships/usergroup_id
 Authorization: Bearer <token>
-Content-Type: application/json
+Content-Type: application/vnd.api+json
 
 {
-  "data": {
-    "type": "template_template_id_has_usergroup_usergroup_id",
-    "id": "{relation_reference_id}",
+  "data": [{
+    "type": "usergroup",
+    "id": "{usergroup_reference_id}",
     "attributes": {
-      "permission": 32768
+      "permission": 180224,
+      "expected_permission": 49152
     }
-  }
+  }]
 }
 ```
 
-Live smoke result for one `template` with two groups:
+- `updateObjectUsergroupPermission` sends PATCH and requires an existing grant.
+  A missing link returns `404` when the caller omits the precondition.
+- `upsertObjectUsergroupPermission` sends POST to create a grant with an explicit
+  mask or update an existing grant. Each request targets exactly one link.
+- `expectedPermission` is optional. If supplied, a missing link or a different
+  stored mask returns `409`. The precondition can use a legacy stored mask
+  containing nongroup bits. The new mask accepts Group bits only.
+- Both methods resolve with no response body. Read the persisted mask through
+  the list route and match on `groupReferenceId`. Readback requires permission
+  to see the relationship.
+- An administrator can manage grants. A resource owner needs Update access to
+  the resource and its table, and Refer access to the group and its table.
+  Account membership uses its separate identifier-only relationship API.
 
-```json
-{
-  "permissions": {
-    "019e5e2a-e147-7b2f-8c40-b19954dc324c": 32768,
-    "019e5e2a-e149-756e-9939-37ed755430ee": 131072
-  }
-}
-```
-
-This validates that each group has a separate permission value on its relation
-row. The SDK method `updateObjectUsergroupPermission(entity, objectId, groupId,
-permission)` first lists the object's usergroups, resolves the matching
-`groupReferenceId` to `relationReferenceId`, and patches the join-table row.
+The historical `updateObjectUsergroupRelationPermission` helper now rejects with
+`DaptinUnsupportedGrantOperationError`. Use the resource ID and target group ID
+with the scoped helper. The SDK retains the old `params` option for source
+compatibility. Scoped writes use no lookup or list query parameters.
 
 ## Remove Object Usergroup
 
@@ -159,4 +153,22 @@ Content-Type: application/json
     }
   ]
 }
+```
+
+A permission mask of `0` clears the grant and leaves the relationship in place.
+Targeted DELETE removes the relationship under the server's unlink permissions.
+
+## Run the Live SDK Tests
+
+Build the SDK, then supply absolute paths to the released Daptin binaries.
+Each test starts a separate loopback-only server with a temporary schema,
+database, and storage directory. The PostgreSQL test also starts its own
+cluster on a private Unix socket. Omit the PostgreSQL path to run SQLite only.
+
+```sh
+npm run build
+DAPTIN_SCOPED_GRANTS_BINARY=/path/to/v0.13.79/daptin \
+DAPTIN_LEGACY_GRANTS_BINARY=/path/to/v0.13.76/daptin \
+DAPTIN_TEST_POSTGRES_BIN=/path/to/postgres/bin \
+node --test test/accessmanager.live.cjs
 ```

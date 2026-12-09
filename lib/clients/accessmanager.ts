@@ -111,7 +111,21 @@ export interface DaptinObjectUsergroupAccessResponse<TGroupAttributes extends ob
 }
 
 export interface DaptinObjectUsergroupUpdateOptions {
+  /** @deprecated Scoped writes no longer perform a relationship lookup. */
   params?: DaptinJsonApiQueryParams | {[key: string]: unknown};
+  expectedPermission?: number;
+}
+
+export interface DaptinAccessManagerOptions {
+  /** Enable scoped grant writes for Daptin v0.13.79 or a server with the equivalent contract. */
+  scopedUsergroupGrants?: boolean;
+}
+
+export class DaptinUnsupportedGrantOperationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DaptinUnsupportedGrantOperationError";
+  }
 }
 
 const permissionScopes: DaptinPermissionScope[] = ["guest", "user", "group"];
@@ -163,19 +177,17 @@ export function summarizePermission(value: DaptinPermissionInput): DaptinPermiss
   return grants;
 }
 
-function objectUsergroupJoinEntityName(entity: string): string {
-  return entity + "_" + entity + "_id_has_usergroup_usergroup_id";
-}
-
 export class AccessManager {
   appConfig: AppConfig;
   tokenGetter: TokenGetter;
   private axios: AxiosInstance;
+  private readonly scopedUsergroupGrants: boolean;
 
-  constructor(appConfig: AppConfig, tokenGetter: TokenGetter, axiosInstance: AxiosInstance) {
+  constructor(appConfig: AppConfig, tokenGetter: TokenGetter, axiosInstance: AxiosInstance, options: DaptinAccessManagerOptions = {}) {
     this.appConfig = appConfig;
     this.tokenGetter = tokenGetter;
     this.axios = axiosInstance;
+    this.scopedUsergroupGrants = options.scopedUsergroupGrants === true;
   }
 
   hasPermission(value: DaptinPermissionInput, flag: number): boolean {
@@ -233,35 +245,58 @@ export class AccessManager {
     groupReferenceId: DaptinReferenceId,
     permission: number,
     options: DaptinObjectUsergroupUpdateOptions = {}
-  ): Promise<any> {
-    const params = options.params || {"page[size]": 1000};
-    const that = this;
-    return this.listObjectUsergroups(entity, objectReferenceId, params).then(function (response) {
-      const relation = response.data.find(function (row) {
-        return row.groupReferenceId === groupReferenceId;
-      });
-      if (!relation) {
-        throw new Error("Usergroup relation not found for group [" + groupReferenceId + "] on [" + entity + "][" + objectReferenceId + "]");
-      }
-      return that.updateObjectUsergroupRelationPermission(entity, relation.relationReferenceId, permission);
-    });
+  ): Promise<void> {
+    return this.writeObjectUsergroupPermission("PATCH", entity, objectReferenceId, groupReferenceId, permission, options.expectedPermission);
   }
 
-  updateObjectUsergroupRelationPermission(
+  upsertObjectUsergroupPermission(
     entity: string,
-    relationReferenceId: DaptinReferenceId,
-    permission: number
-  ): Promise<any> {
-    const joinEntity = objectUsergroupJoinEntityName(entity);
-    return this.request("PATCH", this.resourceUrl(joinEntity, relationReferenceId), {
-      data: {
-        type: joinEntity,
-        id: relationReferenceId,
-        attributes: {
-          permission: permission
-        }
-      }
-    });
+    objectReferenceId: DaptinReferenceId,
+    groupReferenceId: DaptinReferenceId,
+    permission: number,
+    options: DaptinObjectUsergroupUpdateOptions = {}
+  ): Promise<void> {
+    return this.writeObjectUsergroupPermission("POST", entity, objectReferenceId, groupReferenceId, permission, options.expectedPermission);
+  }
+
+  /** @deprecated Use updateObjectUsergroupPermission with the resource and group IDs. */
+  async updateObjectUsergroupRelationPermission(
+    _entity: string,
+    _relationReferenceId: DaptinReferenceId,
+    _permission: number
+  ): Promise<never> {
+    throw new DaptinUnsupportedGrantOperationError(
+      "A join-row ID cannot be used for a scoped grant write. Use updateObjectUsergroupPermission with the resource and group IDs."
+    );
+  }
+
+  private async writeObjectUsergroupPermission(
+    method: "PATCH" | "POST",
+    entity: string,
+    objectReferenceId: DaptinReferenceId,
+    groupReferenceId: DaptinReferenceId,
+    permission: number,
+    expectedPermission?: number
+  ): Promise<void> {
+    if (!this.scopedUsergroupGrants) {
+      throw new DaptinUnsupportedGrantOperationError(
+        "Scoped usergroup grants require Daptin v0.13.79 or a compatible server. Enable scopedUsergroupGrants after confirming server support."
+      );
+    }
+    // An omitted permission would turn the request into an identifier-only relationship write.
+    if (!Number.isSafeInteger(permission) || permission < 0) {
+      throw new TypeError("permission must be a non-negative safe integer");
+    }
+    if (expectedPermission !== undefined && (!Number.isSafeInteger(expectedPermission) || expectedPermission < 0)) {
+      throw new TypeError("expectedPermission must be a non-negative safe integer");
+    }
+    const attributes: {permission: number; expected_permission?: number} = {permission};
+    if (expectedPermission !== undefined) {
+      attributes.expected_permission = expectedPermission;
+    }
+    await this.request(method, this.objectUsergroupRelationshipsUrl(entity, objectReferenceId), {
+      data: [{type: "usergroup", id: groupReferenceId, attributes}]
+    }, undefined, "application/vnd.api+json");
   }
 
   private patchObjectUsergroups(entity: string, objectReferenceId: DaptinReferenceId, data: Array<{type: string; id: string}>): Promise<any> {
@@ -332,24 +367,16 @@ export class AccessManager {
     return this.resourceUrl(entity, objectReferenceId) + "/relationships/usergroup_id";
   }
 
-  private request(method: Method, url: string, data?: any, params?: {[key: string]: any}): Promise<any> {
-    const that = this;
-    return new Promise(function (resolve, reject) {
-      that.axios({
-        url: url,
-        method: method,
-        headers: that.authHeaders(),
-        params: params,
-        data: data
-      }).then(function (response) {
-        resolve(response.data);
-      }, function (error) {
-        reject(error);
-      });
-    });
+  private async request(method: Method, url: string, data?: any, params?: {[key: string]: any}, contentType?: string): Promise<any> {
+    const headers = this.authHeaders();
+    if (contentType) {
+      headers["Content-Type"] = contentType;
+    }
+    const response = await this.axios({url, method, headers, params, data});
+    return response.data;
   }
 
-  private authHeaders() {
+  private authHeaders(): Record<string, string> {
     const token = this.tokenGetter.getToken();
     return token ? {"Authorization": "Bearer " + token} : {};
   }

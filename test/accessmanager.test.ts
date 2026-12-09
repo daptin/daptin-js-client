@@ -4,6 +4,7 @@ import {
   decodePermission,
   DaptinPermissionFlags,
   DaptinPermissionSets,
+  DaptinUnsupportedGrantOperationError,
   hasPermission,
   removePermission,
   summarizePermission
@@ -31,6 +32,17 @@ describe('AccessManager permission helpers', () => {
       {scope: 'group', action: 'read', flag: DaptinPermissionFlags.GroupRead},
       {scope: 'group', action: 'update', flag: DaptinPermissionFlags.GroupUpdate}
     ]);
+  });
+
+  test('supports finite numeric strings through the manager permission methods', () => {
+    const manager = new AccessManager({endpoint: ''} as any, {getToken: () => ''}, jest.fn() as any);
+    const flag = DaptinPermissionFlags.GroupRead;
+
+    expect(manager.hasPermission(String(flag), flag)).toBe(true);
+    expect(manager.addPermission('invalid', flag)).toBe(flag);
+    expect(manager.removePermission(String(flag), flag)).toBe(0);
+    expect(manager.decodePermission(Infinity).group.read).toBe(false);
+    expect(manager.summarizePermission(' ')).toEqual([]);
   });
 });
 
@@ -94,6 +106,29 @@ describe('AccessManager object usergroup helpers', () => {
     });
   });
 
+  test('preserves grant readback with string masks, missing masks and partial metadata', async () => {
+    const raw = {
+      data: [
+        {attributes: {permission: '49152', reference_id: 'link', relation_reference_id: 'group'}},
+        {type: 'usergroup', attributes: {permission: null}},
+        {type: 'usergroup'}
+      ],
+      links: {next: '/next'}
+    };
+    const axios = jest.fn().mockResolvedValueOnce({data: raw}).mockResolvedValueOnce({data: null});
+    const accessManager = new AccessManager(appConfig as any, {getToken: () => ''}, axios as any);
+
+    const result = await accessManager.fetchObjectUsergroups('template', 'template-ref');
+
+    expect(result.links).toEqual(raw.links);
+    expect(result.data[0]).toMatchObject({
+      type: 'usergroup', relationReferenceId: 'link', groupReferenceId: 'group', permission: 49152
+    });
+    expect(result.data.slice(1).map((row) => row.permission)).toEqual([null, null]);
+    expect(axios.mock.calls[0][0].headers).toEqual({});
+    await expect(accessManager.listObjectUsergroups('template', 'template-ref')).resolves.toMatchObject({data: []});
+  });
+
   test('adds an object usergroup relation through the parent relationship payload', async () => {
     const axios = jest.fn().mockResolvedValue({data: {data: {type: 'template'}}});
     const accessManager = new AccessManager(appConfig as any, tokenGetter, axios as any);
@@ -140,87 +175,96 @@ describe('AccessManager object usergroup helpers', () => {
     });
   });
 
-  test('updates object usergroup permission by resolving the group to a relation row', async () => {
-    const listResponse = {
-      data: [{
-        type: 'usergroup',
-        id: 'relation-row-ref',
-        attributes: {
-          permission: 2097151,
-          reference_id: 'relation-row-ref',
-          relation_reference_id: 'group-ref'
-        }
-      }]
-    };
-    const patchResponse = {data: {type: 'template_template_id_has_usergroup_usergroup_id'}};
-    const axios = jest.fn()
-      .mockResolvedValueOnce({data: listResponse})
-      .mockResolvedValueOnce({data: patchResponse});
-    const accessManager = new AccessManager(appConfig as any, tokenGetter, axios as any);
+  const viewer = DaptinPermissionFlags.GroupPeek | DaptinPermissionFlags.GroupRead;
+  const editor = viewer | DaptinPermissionFlags.GroupUpdate;
 
-    const result = await accessManager.updateObjectUsergroupPermission(
-      'template',
-      'template-ref',
-      'group-ref',
-      DaptinPermissionFlags.GroupUpdate
+  function scopedManager(axios: jest.Mock) {
+    return new AccessManager(appConfig as any, tokenGetter, axios as any, {scopedUsergroupGrants: true});
+  }
+
+  test('patches one existing grant by group ID with zero as a valid precondition', async () => {
+    const axios = jest.fn().mockResolvedValue({status: 204, data: ''});
+    const result = await scopedManager(axios).updateObjectUsergroupPermission(
+      'team notes', 'note/ref', 'group-ref', editor,
+      {expectedPermission: 0, params: {'page[size]': 1}}
     );
 
-    expect(result).toBe(patchResponse);
-    expect(axios.mock.calls[0][0]).toMatchObject({
-      url: 'http://localhost:6336/api/template/template-ref/usergroup_id',
-      method: 'GET',
-      params: {'page[size]': 1000}
-    });
-    expect(axios.mock.calls[1][0]).toEqual({
-      url: 'http://localhost:6336/api/template_template_id_has_usergroup_usergroup_id/relation-row-ref',
+    expect(result).toBeUndefined();
+    expect(axios).toHaveBeenCalledTimes(1);
+    expect(axios).toHaveBeenCalledWith({
+      url: 'http://localhost:6336/api/team%20notes/note%2Fref/relationships/usergroup_id',
       method: 'PATCH',
       headers: {
-        Authorization: 'Bearer test-token'
+        Authorization: 'Bearer test-token',
+        'Content-Type': 'application/vnd.api+json'
       },
       params: undefined,
-      data: {
-        data: {
-          type: 'template_template_id_has_usergroup_usergroup_id',
-          id: 'relation-row-ref',
-          attributes: {
-            permission: DaptinPermissionFlags.GroupUpdate
-          }
-        }
-      }
+      data: {data: [{type: 'usergroup', id: 'group-ref', attributes: {
+        permission: editor,
+        expected_permission: 0
+      }}]}
     });
   });
 
-  test('updates object usergroup permission when the relation row id is already known', async () => {
-    const axios = jest.fn().mockResolvedValue({data: {data: {id: 'relation-row-ref'}}});
-    const accessManager = new AccessManager(appConfig as any, tokenGetter, axios as any);
+  test('upserts one grant with an explicit zero mask and no precondition', async () => {
+    const axios = jest.fn().mockResolvedValue({status: 204, data: ''});
+    const result = await scopedManager(axios).upsertObjectUsergroupPermission(
+      'template', 'template-ref', 'group-ref', 0
+    );
 
-    await accessManager.updateObjectUsergroupRelationPermission('template', 'relation-row-ref', DaptinPermissionFlags.GroupRead);
-
-    expect(axios.mock.calls[0][0]).toMatchObject({
-      url: 'http://localhost:6336/api/template_template_id_has_usergroup_usergroup_id/relation-row-ref',
-      method: 'PATCH',
-      data: {
-        data: {
-          type: 'template_template_id_has_usergroup_usergroup_id',
-          id: 'relation-row-ref',
-          attributes: {
-            permission: DaptinPermissionFlags.GroupRead
-          }
-        }
-      }
-    });
-  });
-
-  test('throws when a group relation cannot be found for permission update', async () => {
-    const axios = jest.fn().mockResolvedValue({data: {data: []}});
-    const accessManager = new AccessManager(appConfig as any, tokenGetter, axios as any);
-
-    await expect(accessManager.updateObjectUsergroupPermission(
-      'template',
-      'template-ref',
-      'missing-group-ref',
-      DaptinPermissionFlags.GroupRead
-    )).rejects.toThrow('Usergroup relation not found');
+    expect(result).toBeUndefined();
     expect(axios).toHaveBeenCalledTimes(1);
+    expect(axios).toHaveBeenCalledWith({
+      url: 'http://localhost:6336/api/template/template-ref/relationships/usergroup_id',
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-token',
+        'Content-Type': 'application/vnd.api+json'
+      },
+      params: undefined,
+      data: {data: [{type: 'usergroup', id: 'group-ref', attributes: {permission: 0}}]}
+    });
+  });
+
+  test.each([403, 404, 409, 422])('propagates server status %i without retrying', async (status) => {
+    const error = {response: {status}};
+    const axios = jest.fn().mockRejectedValue(error);
+
+    await expect(scopedManager(axios).updateObjectUsergroupPermission(
+      'template', 'template-ref', 'group-ref', viewer
+    )).rejects.toBe(error);
+    expect(axios).toHaveBeenCalledTimes(1);
+  });
+
+  test('blocks grant writes by default and retires the join-row method', async () => {
+    const axios = jest.fn();
+    const accessManager = new AccessManager(appConfig as any, tokenGetter, axios as any);
+
+    await expect(accessManager.updateObjectUsergroupPermission('template', 'template-ref', 'group-ref', viewer))
+      .rejects.toBeInstanceOf(DaptinUnsupportedGrantOperationError);
+    await expect(accessManager.upsertObjectUsergroupPermission('template', 'template-ref', 'group-ref', viewer))
+      .rejects.toBeInstanceOf(DaptinUnsupportedGrantOperationError);
+    await expect(scopedManager(axios).updateObjectUsergroupRelationPermission('template', 'join-row-ref', viewer))
+      .rejects.toBeInstanceOf(DaptinUnsupportedGrantOperationError);
+    expect(axios).not.toHaveBeenCalled();
+  });
+
+  test.each([undefined, null, NaN, Infinity, -1, 1.5, '49152', Number.MAX_SAFE_INTEGER + 1])(
+    'rejects an invalid mask %p before making a relationship request',
+    async (mask) => {
+      const axios = jest.fn();
+      await expect(scopedManager(axios).updateObjectUsergroupPermission(
+        'template', 'template-ref', 'group-ref', mask as number
+      )).rejects.toThrow('permission must be a non-negative safe integer');
+      expect(axios).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each([-1, 0.5])('rejects invalid precondition %p before making a relationship request', async (expectedPermission) => {
+    const axios = jest.fn();
+    await expect(scopedManager(axios).upsertObjectUsergroupPermission(
+      'template', 'template-ref', 'group-ref', viewer, {expectedPermission}
+    )).rejects.toThrow('expectedPermission must be a non-negative safe integer');
+    expect(axios).not.toHaveBeenCalled();
   });
 });

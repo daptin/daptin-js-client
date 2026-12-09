@@ -291,6 +291,7 @@ construct generated join-table names.
 
 ```ts
 import {
+  DaptinClient,
   DaptinPermissionFlags,
   addPermission,
   hasPermission
@@ -307,52 +308,50 @@ const readWrite = addPermission(
 );
 ```
 
-Object usergroup rows expose both ids used by Daptin:
-
-- `relationReferenceId`: the generated relation row id. This is the row patched
-  when changing a group's permission on an object.
-- `groupReferenceId`: the target `usergroup` row id.
-
-```ts
-await daptinClient.accessManager.addObjectUsergroup(
-  'template',
-  templateId,
-  groupId
-);
-
-const access = await daptinClient.accessManager.listObjectUsergroups(
-  'template',
-  templateId,
-  {'page[size]': 10, 'page[number]': 1}
-);
-
-const row = access.data[0];
-console.log(row.group.name, row.groupReferenceId, row.relationReferenceId, row.permission);
-
-await daptinClient.accessManager.updateObjectUsergroupPermission(
-  'template',
-  templateId,
-  groupId,
-  DaptinPermissionFlags.GroupRead
-);
-
-await daptinClient.accessManager.removeObjectUsergroup(
-  'template',
-  templateId,
-  groupId
-);
-```
-
-If you already have the relation row id from `listObjectUsergroups`, you can
-patch it directly without another lookup:
+Scoped grant writes require Daptin **v0.13.79 or a server with the same grant
+contract**. Enable `scopedUsergroupGrants` in the fifth `DaptinClient` constructor
+argument after confirming server support. Without this option, the write helpers
+reject with `DaptinUnsupportedGrantOperationError` before sending a request.
 
 ```ts
-await daptinClient.accessManager.updateObjectUsergroupRelationPermission(
-  'template',
-  row.relationReferenceId,
-  DaptinPermissionFlags.GroupUpdate
-);
+const client = new DaptinClient(endpoint, false, tokenGetter, undefined, {
+  scopedUsergroupGrants: true
+});
+const access = client.accessManager;
+const viewer = DaptinPermissionFlags.GroupPeek | DaptinPermissionFlags.GroupRead;
+const editor = viewer | DaptinPermissionFlags.GroupUpdate;
+
+await access.upsertObjectUsergroupPermission('template', templateId, groupId, viewer);
+
+await access.updateObjectUsergroupPermission('template', templateId, groupId, editor, {
+  expectedPermission: viewer
+});
+
+const grants = await access.listObjectUsergroups('template', templateId);
+const grant = grants.data.find((row) => row.groupReferenceId === groupId);
+console.log(grant?.permission);
+
+await access.removeObjectUsergroup('template', templateId, groupId);
 ```
+
+`upsertObjectUsergroupPermission` creates the grant with the supplied mask or
+sets the mask on the existing grant. `updateObjectUsergroupPermission` requires
+an existing link. Both resolve without a response body and accept Group
+permission bits. An `expectedPermission` mismatch returns `409`. The list
+endpoint provides persisted readback to callers with permission to see the
+relationship. Pass pagination options to the list method when needed.
+
+Use a mask of `0` to clear the grant while keeping the link. Use
+`removeObjectUsergroup` to unlink it. `addObjectUsergroup` continues to link using
+the server's default permission. Use the explicit-mask upsert when extending
+access with a specific permission.
+
+`updateObjectUsergroupRelationPermission` is deprecated and rejects with
+`DaptinUnsupportedGrantOperationError`. Replace it with
+`updateObjectUsergroupPermission(entity, objectId, row.groupReferenceId, mask)`.
+`relationReferenceId` identifies the internal link, and `groupReferenceId`
+identifies the target group. See [Access API shapes](docs/access-api-shapes.md)
+for the wire contract and live test instructions.
 
 Integration APIs
 ==
