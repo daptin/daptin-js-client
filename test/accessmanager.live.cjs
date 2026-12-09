@@ -8,9 +8,11 @@ const {setTimeout: delay} = require('node:timers/promises');
 const {test} = require('node:test');
 const {
   DaptinClient,
+  InMemoryTokenStore,
   DaptinPermissionFlags: flags,
   DaptinPermissionSets: masks,
-  DaptinUnsupportedGrantOperationError
+  DaptinUnsupportedGrantOperationError,
+  StateMachineHttpError
 } = require('../dist/main');
 
 const modernBinary = process.env.DAPTIN_SCOPED_GRANTS_BINARY;
@@ -71,7 +73,7 @@ function postgresFixture(directory, bin) {
   return {type: 'postgres', connection: `postgres:///postgres?${params}`, stop};
 }
 
-async function withDaptin(binary, databaseType, run) {
+async function withDaptin(binary, databaseType, run, fixtureSchema = schema) {
   assert.ok(isAbsolute(binary), 'Set the Daptin binary to an absolute executable path');
   const directory = mkdtempSync('/tmp/daptin-sdk-live-');
   let database = {type: 'sqlite3', connection: join(directory, 'fixture.db'), stop() {}};
@@ -90,7 +92,7 @@ async function withDaptin(binary, databaseType, run) {
 
   try {
     if (databaseType === 'postgres') database = postgresFixture(directory, postgresBin);
-    writeFileSync(join(directory, 'schema_grant_probe.yaml'), schema);
+    writeFileSync(join(directory, 'schema_sdk_probe.yaml'), fixtureSchema);
     const storage = join(directory, 'storage');
     mkdirSync(storage);
     const ports = new Set();
@@ -169,13 +171,20 @@ async function withDaptin(binary, databaseType, run) {
     }
     throw error;
   } finally {
-    signal('SIGTERM');
-    if (exited) {
-      await Promise.race([exited, delay(2_000, undefined, {ref: false})]);
-      signal('SIGKILL');
-      await exited;
+    try {
+      if (child?.pid && child.exitCode === null && child.signalCode === null) {
+        signal('SIGTERM');
+        const stopped = await Promise.race([
+          exited.then(() => true), delay(2_000, false, {ref: false})
+        ]);
+        if (!stopped && child.exitCode === null && child.signalCode === null) {
+          signal('SIGKILL');
+          await exited;
+        }
+      }
+    } finally {
+      database.stop();
     }
-    database.stop();
     if (passed) rmSync(directory, {recursive: true, force: true});
     else console.error(`Retained failed fixture at ${directory}`);
   }
@@ -330,3 +339,96 @@ test('scoped grants on Daptin with PostgreSQL', {timeout: 90_000, skip: !modernB
   withDaptin(modernBinary, 'postgres', exerciseScopedGrants));
 test('compatibility guard and linkage on legacy Daptin', {timeout: 90_000, skip: !legacyBinary}, () =>
   withDaptin(legacyBinary, 'sqlite3', exerciseLegacyGrants));
+
+const stateEntity = 'sdk_state_probe';
+const stateSchema = `Tables:
+  - TableName: ${stateEntity}
+    Permission: 63
+    DefaultPermission: ${masks.UserCrud}
+    IsStateTrackingEnabled: true
+    Columns:
+      - Name: title
+        ColumnType: label
+        DataType: varchar(100)
+StateMachineDescriptions:
+  - Name: sdk_state_workflow
+    InitialState: pending
+    Events:
+      - Name: approve
+        Src: [pending]
+        Dst: approved
+`;
+
+test('Node auth, typed updates, and state transitions with a live Daptin server',
+  {timeout: 90_000, skip: !modernBinary}, () =>
+    withDaptin(modernBinary, 'sqlite3', async ({endpoint, request, signUp, admin}) => {
+      const other = await signUp('unprivileged', admin);
+      const create = async (title) =>
+        (await request('POST', '/api/' + stateEntity, admin, record(stateEntity, {title}), 201)).data.id;
+      const first = await create('First');
+      const second = await create('Second');
+
+      const sdk = new DaptinClient(endpoint);
+      assert.ok(sdk.tokenGetter instanceof InMemoryTokenStore);
+      assert.equal(sdk.tokenGetter.getToken(), null);
+      sdk.jsonApi.define(stateEntity, {title: ''});
+      assert.deepEqual((await sdk.jsonApi.findAll(stateEntity)).data, []);
+      const actions = await sdk.authManager.signin('admin@test.local', password);
+      const token = sdk.authManager.extractToken(actions);
+      assert.ok(token);
+      sdk.tokenGetter.setToken(token);
+      assert.equal((await sdk.jsonApi.findAll(stateEntity)).data.length, 2);
+
+      await sdk.jsonApi.update(stateEntity, {id: first, title: 'Two-argument update'});
+      let persisted = await request('GET', `/api/${stateEntity}/${first}`, admin, undefined, 200);
+      assert.equal(persisted.data.attributes.title, 'Two-argument update');
+      await sdk.jsonApi.update(stateEntity, first, {id: second, title: 'Three-argument update'});
+      persisted = await request('GET', `/api/${stateEntity}/${first}`, admin, undefined, 200);
+      assert.equal(persisted.data.attributes.title, 'Three-argument update');
+      persisted = await request('GET', `/api/${stateEntity}/${second}`, admin, undefined, 200);
+      assert.equal(persisted.data.attributes.title, 'Second');
+
+      const definitions = await request('GET', '/api/smd', admin, undefined, 200);
+      const definition = definitions.data.find((row) => row.attributes.name === 'sdk_state_workflow').id;
+      const states = sdk.stateMachineManager;
+      assert.deepEqual((await states.getForObject(stateEntity, first)).data, []);
+      const started = await states.start(definition, {typeName: stateEntity, referenceId: first});
+      assert.equal(started.status, 200);
+      await states.start(definition, {typeName: stateEntity, referenceId: second});
+      const firstState = (await states.getForObject(stateEntity, first, definition)).data;
+      const secondState = (await states.getForObject(stateEntity, second)).data;
+      assert.equal(firstState.length, 1);
+      assert.equal(secondState.length, 1);
+      assert.notEqual(firstState[0].id, secondState[0].id);
+      assert.equal(firstState[0].attributes.current_state, 'pending');
+      assert.equal((await states.event(stateEntity, firstState[0].id, 'approve')).status, 200);
+      assert.equal((await states.getForObject(stateEntity, first, definition)).data[0].attributes.current_state, 'approved');
+      assert.equal((await states.getForObject(stateEntity, second)).data[0].attributes.current_state, 'pending');
+      await assert.rejects(states.event(stateEntity, firstState[0].id, 'approve'), (error) => {
+        assert.ok(error instanceof StateMachineHttpError);
+        assert.equal(error.status, 400);
+        assert.equal(error.data.errors[0].title, 'Invalid Transition');
+        return true;
+      });
+
+      // Let a non-owner see the state and subject while denying the definition's Execute permission.
+      const grantRead = (type, id) => request('PATCH', `/api/${type}/${id}`, admin,
+        record(type, {permission: masks.UserCrud | flags.GuestPeek | flags.GuestRead}, id), 200);
+      await grantRead(stateEntity, second);
+      await grantRead(stateEntity + '_state', secondState[0].id);
+      await grantRead('smd', definition);
+      const tables = await request('GET', '/api/world?page[size]=200', admin, undefined, 200);
+      const stateTable = tables.data.find((row) => row.attributes.table_name === stateEntity + '_state').id;
+      await request('PATCH', '/api/world/' + stateTable, admin,
+        record('world', {permission: flags.GuestPeek | flags.GuestRead | flags.GuestCreate}, stateTable), 200);
+      const denied = new DaptinClient(endpoint, false, new InMemoryTokenStore(other));
+      await assert.rejects(denied.stateMachineManager.event(stateEntity, secondState[0].id, 'approve'), (error) => {
+        assert.ok(error instanceof StateMachineHttpError);
+        assert.equal(error.status, 403);
+        return true;
+      });
+
+      await sdk.authManager.signout();
+      assert.equal(sdk.tokenGetter.getToken(), null);
+      assert.deepEqual((await sdk.jsonApi.findAll(stateEntity)).data.map((row) => row.id), [second]);
+    }, stateSchema));

@@ -27,9 +27,7 @@ export class AuthManager {
   }
 
   signout() {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem('token');
-    }
+    this.tokenGetter.setToken?.(null);
     return Promise.resolve();
   }
 
@@ -76,12 +74,12 @@ export class AuthManager {
     });
   }
 
-  extractToken(response: any[]): string | null {
-    if (!response || !Array.isArray(response)) {
+  extractToken(response: unknown): string | null {
+    if (!Array.isArray(response)) {
       return null;
     }
     for (const item of response) {
-      if (item.ResponseType === 'client.store.set' && item.Attributes?.key === 'token') {
+      if (item?.ResponseType === 'client.store.set' && item.Attributes?.key === 'token' && typeof item.Attributes.value === 'string') {
         return item.Attributes.value;
       }
     }

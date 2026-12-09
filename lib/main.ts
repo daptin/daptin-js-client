@@ -3,7 +3,7 @@ import {ActionManager} from "./clients/actionmanager"
 import {AppConfig} from './clients/appconfig'
 import {StatsManager} from './clients/statsmanager'
 import {WorldManager} from './clients/worldmanager'
-import {TokenGetter} from "./clients/interface";
+import {InMemoryTokenStore, TokenGetter} from "./clients/interface";
 import {ConfigManager} from "./clients/configmanager";
 import AggregationClient from "./clients/aggregate_client";
 import {AssetManager} from "./clients/assetmanager";
@@ -20,13 +20,17 @@ import {RelationshipManager} from "./clients/relationshipmanager";
 import {StorageManager} from "./clients/storagemanager";
 import {AccessManager} from "./clients/accessmanager";
 import type {DaptinAccessManagerOptions} from "./clients/accessmanager";
-import type {DaptinJsonApiClientLike} from "./types/jsonapi";
+import type {DaptinJsonApiClientLike, DaptinJsonApiQueryParams, DaptinJsonApiUpdatePayload} from "./types/jsonapi";
 
 export type * from "./types/action";
 export type * from "./types/entity";
 export type * from "./types/jsonapi";
 export type * from "./types/schema";
 export type * from "./types/system";
+export {InMemoryTokenStore} from "./clients/interface";
+export type {TokenGetter} from "./clients/interface";
+export {StateMachineHttpError} from "./clients/statemachinemanager";
+export type {StateMachineStartRequest, StateMachineResponse, StateMachineStateList} from "./clients/statemachinemanager";
 export {
   AccessManager,
   addPermission,
@@ -72,10 +76,31 @@ export type {
 
 const JsonApi =  require("devour-client");
 
-class LocalStorageTokenGetter {
-  getToken(): string {
-    return localStorage.getItem("token")
+class BrowserTokenStore implements TokenGetter {
+  constructor(private storage: Storage) {}
+
+  getToken(): string | null {
+    return this.storage.getItem("token");
   }
+
+  setToken(token: string | null): void {
+    if (token === null) {
+      this.storage.removeItem("token");
+    } else {
+      this.storage.setItem("token", token);
+    }
+  }
+}
+
+function defaultTokenStore(): TokenGetter {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return new BrowserTokenStore(window.localStorage);
+    }
+  } catch {
+    // Browser storage can be unavailable in sandboxed contexts.
+  }
+  return new InMemoryTokenStore();
 }
 
 export class DaptinClient {
@@ -102,7 +127,7 @@ export class DaptinClient {
   public storageManager: StorageManager;
   public accessManager: AccessManager;
 
-  constructor(endpoint, debug, tokenGetter, axiosConfig: any, accessOptions: DaptinAccessManagerOptions = {}) {
+  constructor(endpoint: string, debug: boolean | null = false, tokenGetter?: TokenGetter | null, axiosConfig: any = {}, accessOptions: DaptinAccessManagerOptions = {}) {
     const that = this;
     debug = debug || false;
     axiosConfig = axiosConfig || {}
@@ -117,7 +142,7 @@ export class DaptinClient {
     }) as DaptinJsonApiClientLike;
     that.jsonApi.axios = axiosInstance;
 
-    that.tokenGetter = tokenGetter || new LocalStorageTokenGetter();
+    that.tokenGetter = tokenGetter || defaultTokenStore();
     that.actionManager = new ActionManager(that.appConfig, that.tokenGetter, axiosInstance);
     that.worldManager = new WorldManager(that.appConfig, that.tokenGetter, that.jsonApi, that.actionManager, axiosInstance);
     that.statsManager = new StatsManager(that.appConfig, that.tokenGetter, axiosInstance);
@@ -137,16 +162,29 @@ export class DaptinClient {
     that.storageManager = new StorageManager(that.actionManager);
     that.accessManager = new AccessManager(that.appConfig, that.tokenGetter, axiosInstance, accessOptions);
 
-    that.jsonApi.insertMiddlewareBefore("HEADER", {
+    that.jsonApi.insertMiddlewareAfter("HEADER", {
       name: "Auth Header middleware",
-      req: function (req) {
-        let token = that.tokenGetter.getToken();
+      req: function (payload) {
+        const token = that.tokenGetter.getToken();
         if (token) {
-          that.jsonApi.headers['Authorization'] = 'Bearer ' + token;
+          payload.req.headers = {...payload.req.headers, Authorization: "Bearer " + token};
         }
-        return req
+        return payload;
       }
     });
+
+    const update = that.jsonApi.update.bind(that.jsonApi);
+    that.jsonApi.update = function (
+      typeName: string,
+      payloadOrId: DaptinJsonApiUpdatePayload | string,
+      attributesOrParams?: Record<string, unknown> | DaptinJsonApiQueryParams,
+      meta?: Record<string, unknown>
+    ) {
+      if (typeof payloadOrId === "string") {
+        return update(typeName, {...attributesOrParams, id: payloadOrId});
+      }
+      return update(typeName, payloadOrId, attributesOrParams, meta);
+    };
 
     that.installJsonApiModelFallback();
 

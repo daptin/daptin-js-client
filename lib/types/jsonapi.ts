@@ -105,6 +105,9 @@ export interface DaptinJsonApiQueryParams<TColumn extends string = string> {
   [key: string]: unknown;
 }
 
+export type DaptinJsonApiUpdatePayload<TAttributes extends object = Record<string, unknown>> =
+  Partial<TAttributes> & {id: DaptinReferenceId};
+
 export interface DaptinJsonApiClientLike {
   headers?: Record<string, string>;
   axios?: unknown;
@@ -124,9 +127,17 @@ export interface DaptinJsonApiClientLike {
   ): Promise<DaptinJsonApiSingleResponse<TAttributes>>;
   update?<TAttributes extends object = Record<string, unknown>>(
     typeName: string,
+    payload: DaptinJsonApiUpdatePayload<TAttributes>,
+    params?: DaptinJsonApiQueryParams,
+    meta?: Record<string, unknown>
+  ): Promise<DaptinJsonApiSingleResponse<TAttributes>>;
+  /** @deprecated Pass a single payload with an id instead. */
+  update?<TAttributes extends object = Record<string, unknown>>(
+    typeName: string,
     id: DaptinReferenceId,
     payload: Partial<TAttributes>
   ): Promise<DaptinJsonApiSingleResponse<TAttributes>>;
   destroy?(typeName: string, id: DaptinReferenceId): Promise<unknown>;
   insertMiddlewareBefore?(target: string, middleware: Record<string, unknown>): unknown;
+  insertMiddlewareAfter?(target: string, middleware: Record<string, unknown>): unknown;
 }

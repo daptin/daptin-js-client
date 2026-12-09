@@ -1,5 +1,18 @@
 export interface TokenGetter {
-  getToken(): string
+  getToken(): string | null | undefined;
+  setToken?(token: string | null): void;
+}
+
+export class InMemoryTokenStore implements TokenGetter {
+  constructor(private token: string | null = null) {}
+
+  getToken(): string | null {
+    return this.token;
+  }
+
+  setToken(token: string | null): void {
+    this.token = token;
+  }
 }
 
 export interface AppConfigProvider {

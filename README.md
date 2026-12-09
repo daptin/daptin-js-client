@@ -110,6 +110,37 @@ const response: DaptinActionResponse = await daptinClient.actionManager.doAction
 const tableInfo: DaptinTableInfo | undefined = undefined;
 ```
 
+Update a JSON:API resource by placing its reference ID in the payload.
+
+```ts
+await daptinClient.worldManager.loadModel('product');
+await daptinClient.jsonApi.update!('product', {id: productId, name: 'New name'});
+```
+
+Authentication in browsers and Node
+==
+
+The default client reads the browser's `localStorage` when available and uses a
+per-client in-memory token store in Node. Sign-in returns action responses.
+Extract and store the token before making authenticated calls.
+
+```ts
+import {DaptinClient, InMemoryTokenStore} from 'daptin-client';
+
+// Omit the third argument to use the browser or Node default store.
+const tokens = new InMemoryTokenStore();
+const client = new DaptinClient(endpoint, false, tokens);
+const actions = await client.authManager.signin(email, password);
+const token = client.authManager.extractToken(actions);
+if (!token) throw new Error('Sign-in did not return a token');
+client.tokenGetter.setToken?.(token);
+await client.jsonApi.findAll('product');
+await client.authManager.signout();
+```
+
+The default browser store uses the `token` key. A custom getter can implement
+`setToken` to let `authManager.signout()` clear its token.
+
 Action APIs
 ==
 
@@ -434,18 +465,23 @@ State Machine APIs
 ==
 
 ```js
-const started = await daptinClient.stateMachineManager.start(stateMachineId, {
+const states = daptinClient.stateMachineManager;
+await states.start(stateMachineId, {
   typeName: 'document',
   referenceId: documentId
 });
 
-const transitioned = await daptinClient.stateMachineManager.event(
-  'document',
-  started.data.reference_id,
-  'approve',
-  {comment: 'Looks good'}
-);
+const {data: instances} = await states.getForObject('document', documentId, stateMachineId);
+if (instances.length !== 1 || !instances[0].id) {
+  throw new Error('Expected exactly one visible state instance');
+}
+await states.event('document', instances[0].id, 'approve');
 ```
+
+`start()` returns the server acknowledgement. `getForObject()` queries the
+public state resource by the tracked record and, when supplied, the state
+machine definition. HTTP failures expose `status`, `data`, and `headers` on
+`StateMachineHttpError`.
 
 Feed APIs
 ==
